@@ -312,7 +312,7 @@ wrap_plots(plots, ncol = 3)
 # 8. Condition-wise comparison
 #-------------------------------
 spatial_integrated <- PrepSCTFindMarkers(spatial_integrated)
-
+DefaultAssay(spatial_integrated) <- "SCT"
 
 Idents(spatial_integrated) <- "condition"
 markers_LPS_vs_control <- FindMarkers(
@@ -370,6 +370,9 @@ wrap_plots(plots, ncol = 1)
 # 9. Cluster-wise comparison (Spatial)
 #-------------------------------
 
+#-------------------------------
+# spot-level DE #pseudoreplication #exploratory
+#-------------------------------           
 #Set identities to clusters
 Idents(spatial_integrated) <- "seurat_clusters"
 levels(Idents(spatial_integrated))
@@ -435,4 +438,202 @@ plots <- lapply(top2_genes, function(gene) {
 
 # Stack genes vertically (one row per gene)
 wrap_plots(plots, ncol = 1)
+
+
+#====================================================
+# Per-sample DE + Meta-analysis (Fisher)
+# Spatial transcriptomics (Visium) – SCT normalized
+#====================================================
+
+#----------------------------------------------------
+# 1. Prepare each sample for SCT-based DE
+#    (Required when multiple SCT models exist)
+#----------------------------------------------------
+spatial_list <- lapply(spatial_list, function(obj) {
+  PrepSCTFindMarkers(obj)
+})
+
+
+#----------------------------------------------------
+# 2. Function: Run DE for one sample vs
+#    all samples from the opposite condition
+#----------------------------------------------------
+library(dplyr)
+
+run_sample_DE <- function(sample_name, spatial_list) {
+  
+  # Extract the current sample
+  obj <- spatial_list[[sample_name]]
+  
+  # Identify the condition of this sample (control or LPS)
+  cond <- unique(obj$condition)
+  
+  # Select samples from the opposite condition
+  other_objs <- spatial_list[
+    sapply(spatial_list, function(x) unique(x$condition) != cond)
+  ]
+  
+  # Merge current sample with opposite-condition samples
+  merged <- merge(obj, y = other_objs)
+  
+  # Use SCT assay for DE
+  DefaultAssay(merged) <- "SCT"
+  
+  # Set identities to condition
+  Idents(merged) <- "condition"
+  
+  # Differential expression:
+  # current sample condition vs opposite condition
+  markers <- FindMarkers(
+    merged,
+    ident.1 = cond,
+    ident.2 = setdiff(c("control", "LPS"), cond),
+    assay = "SCT",
+    slot = "data",
+    logfc.threshold = 0,
+    min.pct = 0
+  )
+  
+  # Add gene and sample identifiers
+  markers$gene   <- rownames(markers)
+  markers$sample <- sample_name
+  
+  return(markers)
+}
+
+
+#----------------------------------------------------
+# 3. Run per-sample DE for all spatial samples
+#----------------------------------------------------
+de_list <- lapply(
+  names(spatial_list),
+  run_sample_DE,
+  spatial_list = spatial_list
+)
+
+# Combine all DE results into one table
+de_all <- bind_rows(de_list)
+
+
+#----------------------------------------------------
+# 4. Meta-analysis across samples using Fisher’s method
+#----------------------------------------------------
+meta_results <- de_all %>%
+  group_by(gene) %>%
+  summarise(
+    # Number of samples contributing to this gene
+    n_samples = n(),
+    
+    # Fisher's combined test statistic
+    fisher_stat = -2 * sum(log(pmax(p_val, 1e-300))),
+    
+    # Fisher's combined p-value
+    fisher_p = pchisq(
+      fisher_stat,
+      df = 2 * n_samples,
+      lower.tail = FALSE
+    ),
+    
+    # Average log2 fold change across samples
+    mean_logFC = mean(avg_log2FC),
+    
+    # Direction of regulation
+    direction = ifelse(mean_logFC > 0, "LPS_up", "Control_up")
+  ) %>%
+  ungroup() %>%
+  
+  # Multiple testing correction
+  mutate(p_adj = p.adjust(fisher_p, method = "BH"))
+
+
+#----------------------------------------------------
+# 5. Select significant meta-analysis genes
+#----------------------------------------------------
+sig_meta_genes <- meta_results %>%
+  filter(
+    p_adj < 0.05,
+    abs(mean_logFC) > 0.5
+  ) %>%
+  arrange(p_adj)
+
+
+#----------------------------------------------------
+# 6. Inspect results
+#----------------------------------------------------
+
+# Top significant genes
+head(sig_meta_genes)
+
+# Directionality summary
+table(sig_meta_genes$direction)
+
+# Top LPS-upregulated genes
+head(sig_meta_genes[sig_meta_genes$direction == "LPS_up", ])
+
+#====================================================
+# Pseudobulk differential expression
+# Spatial transcriptomics (Visium) – SCT normalized
+#====================================================
+
+library(Seurat)
+library(dplyr)
+
+#----------------------------------------------------
+# 1. Aggregate spots → sample-level expression
+#    (Removes spatial pseudoreplication)
+#----------------------------------------------------
+pseudo_bulk <- AggregateExpression(
+  spatial_integrated,
+  group.by = c("sample_id", "condition"),
+  assays = "SCT"
+)
+
+#----------------------------------------------------
+# 2. Create a Seurat object from pseudobulk matrix
+#----------------------------------------------------
+pb_mat <- pseudo_bulk$SCT
+
+pb_seurat <- CreateSeuratObject(pb_mat)
+
+#----------------------------------------------------
+# 3. Reconstruct metadata from column names
+#    (Format: sampleID_condition)
+#----------------------------------------------------
+pb_seurat$sample_id <- sub("_(control|LPS)$", "", colnames(pb_seurat))
+pb_seurat$condition <- sub("^.*_", "", colnames(pb_seurat))
+
+# Ensure correct factor ordering
+pb_seurat$condition <- factor(
+  pb_seurat$condition,
+  levels = c("control", "LPS")
+)
+
+# Sanity check
+table(pb_seurat$condition)
+
+#----------------------------------------------------
+# 4. Differential expression: LPS vs control
+#    (Sample-level replication)
+#----------------------------------------------------
+Idents(pb_seurat) <- "condition"
+
+markers_LPS_vs_control_pb <- FindMarkers(
+  pb_seurat,
+  ident.1 = "LPS",
+  ident.2 = "control",
+  logfc.threshold = 0.25,
+  min.pct = 0.1,
+  test.use = "wilcox"
+)
+
+#----------------------------------------------------
+# 5. Filter significant genes
+#----------------------------------------------------
+sig_pb_genes <- subset(
+  markers_LPS_vs_control_pb,
+  p_val_adj < 0.05 & abs(avg_log2FC) > 0.5
+)
+
+# Inspect results
+head(sig_pb_genes[order(sig_pb_genes$p_val_adj), ])
 
