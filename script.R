@@ -235,8 +235,7 @@ spatial_list <- lapply(spatial_list, function(obj) {
 
 
 #-------------------------------
-# 5. Integration across samples (condition-aware)
-#    Use this ONLY if you want cross-sample comparison
+# 5. Integration across samples 
 #-------------------------------
 # Select features
 features <- SelectIntegrationFeatures(
@@ -436,3 +435,4 @@ plots <- lapply(top2_genes, function(gene) {
 
 # Stack genes vertically (one row per gene)
 wrap_plots(plots, ncol = 1)
+
